@@ -28,6 +28,10 @@ web/tests/<id>.test.ts 可选，前端逻辑测试
 
 数据采集、预处理、推理和异常判断由各组完成。耗时算法离线运行，服务只读取已生成的成果。各组可自行组织目录内的脚本和算法环境。普通接入无需修改 main.py、App.vue、MineScene.vue 或共享依赖。公共改动请单独说明兼容性和回退方式。
 
+### 导航入口
+
+后端发现有效清单后，前端从 GET /api/topics 读取列表，在左侧「工程分析」自动生成入口。请用简短、可区分的 name，收起导航时会显示前两个字符。点击专题会在三维视图叠加点位，右侧显示数据和可选的 Panel.vue。智能问答、制图与报告沿用当前专题。新增专题无需修改 ModuleNav.vue，也无需在顶部或右侧添加入口。
+
 ## 2. 清单与成果
 
 参照 [manifest.json](docs/example_topic/manifest.json) 和 [snapshot.json](docs/example_topic/snapshot.json)。以 [Pydantic 模型](backend/topics/__init__.py) 为准，未知字段会被拒绝。

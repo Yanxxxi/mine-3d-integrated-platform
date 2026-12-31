@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
+from .pointcloud.api import create_router as cloud_router
 from .exports import Kind, export_files
 from .qa import DeepSeekClient, answer
 from .topics import Contract, Snapshot, Topic, discover, load_snapshot, module_router
@@ -52,6 +53,7 @@ class Result(Contract):
 
 def create_app(output_dir=None, web_dist=None, deepseek=None, topics=None):
     app = FastAPI(title="矿井空间信息平台", version="1.0")
+    app.include_router(cloud_router())
     registry = discover() if topics is None else topics
     client = deepseek or DeepSeekClient.from_env()
     output = Path(output_dir or os.getenv("MINE_OUTPUT_DIR", ROOT / "output")) / "topics"

@@ -4,10 +4,18 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import UiIcon from './components/UiIcon.vue'
 import { toWorld, type Position, type Observation } from './topics'
+import type { Cloud } from './cloud'
+import { CLOUD_POINT_SIZE, buildCloud, cloudClippingPlanes, cloudState, type CloudSceneRuntime } from './cloudScene'
+import { appendPick, pickCloudPoint, pointLocalCoordinates } from './cloudPick'
+import { createMeasurementOverlay, type MeasurementOverlay, type MeasurementSummary } from './cloudMeasure'
+
 const props = defineProps<{
+  cloud?: Cloud
   points: Observation[]
   targets: string[]
   view: string
+  presentation?: boolean
+  engineering?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -26,6 +34,9 @@ const PANORAMA_DIR = new THREE.Vector3(0.64, 0.73, 0.21).normalize()
 const GROUND_DIR = new THREE.Vector3(0.78, 0.52, 1.3).normalize()
 const PORTAL_DIR = new THREE.Vector3(0.8, 0.43, 1.3).normalize()
 const UNDERGROUND_DIR = new THREE.Vector3(0.78, 0.62, 0.32).normalize()
+const PRESENTATION_UNDERGROUND_DIR = new THREE.Vector3(0.9, 1.25, 0.78).normalize()
+const PRESENTATION_FRAME_MARGIN = 0.84
+const PRESENTATION_FRAME_SAMPLE_LIMIT = 16000
 const KEY_LIGHT_DIR = new THREE.Vector3(-0.45, 1.25, 0.85).normalize()
 const FILL_LIGHT_DIR = new THREE.Vector3(1.05, 0.55, 0.72).normalize()
 
@@ -102,6 +113,8 @@ const webglError = ref('')
 const isCompact = ref(false)
 const xrayMode = ref(false)
 const localPicked = ref('')
+const measureInfo = shallowRef<MeasurementSummary | null>(null)
+const measureLabelRef = ref<HTMLElement | null>(null)
 
 const labelDefs = shallowRef<LabelDef[]>([])
 
@@ -139,11 +152,16 @@ let slabMaterials: SlabMaterialState[] = []
 let slabMeshes: THREE.Mesh[] = []
 let groundLid: THREE.Mesh | null = null
 let undergroundBounds = new THREE.Box3()
+let presentationFrameSource: ArrayBuffer | null = null
+let presentationFrameSamples: Float32Array | null = null
 let siteBox = new THREE.Box3(new THREE.Vector3(-24, -4, -28), new THREE.Vector3(24, 8, 20))
 let siteRadius = 34
 let keyLight: THREE.DirectionalLight | null = null
 let fillLight: THREE.DirectionalLight | null = null
 let hemiLight: THREE.HemisphereLight | null = null
+let rimLight: THREE.DirectionalLight | null = null
+let measureOverlay: MeasurementOverlay | null = null
+let cloudRuntime: CloudSceneRuntime | null = null
 
 const raycaster = new THREE.Raycaster()
 const pointerNdc = new THREE.Vector2()
@@ -282,6 +300,11 @@ const viewMode = computed<ViewKey>(() => {
   if (props.view === '地下') return 'underground'
   return 'panorama'
 })
+
+// 只有点云工程页的显式量测开关才进入吸附拾取；展示页和普通模式不受影响。
+const measuring = computed(
+  () => Boolean(props.cloud && props.engineering && !props.presentation && cloudState(props.cloud)?.measure),
+)
 
 const knownTargetIds = computed<Set<string>>(() => {
   const ids = new Set<string>(['portal'])
@@ -887,6 +910,10 @@ function computeParcelSpec(data: NormalizedData, mainRoute: RouteRuntime | null)
   }
   for (const route of data.routes) for (const point of route.worldPoints) include(point)
 
+  if (props.cloud) {
+    include(undergroundBounds.min)
+    include(undergroundBounds.max)
+  }
   const spanX = maxX - minX
   const spanZ = maxZ - minZ
   const sideMargin = clamp(Math.max(13, spanX * 0.25), 13, 25)
@@ -2259,10 +2286,17 @@ function setupLights(): void {
   fillLight.name = '辅光-青蓝'
   scene.add(fillLight)
   scene.add(fillLight.target)
+
+  rimLight = new THREE.DirectionalLight(0x86dcff, 0)
+  rimLight.name = '轮廓光-展示'
+  rimLight.visible = false
+  scene.add(rimLight)
+  scene.add(rimLight.target)
 }
 
 function updateLights(center: THREE.Vector3, radius: number): void {
   if (!hemiLight || !keyLight || !fillLight) return
+  const presentation = Boolean(props.presentation)
   keyLight.position.copy(center).addScaledVector(KEY_LIGHT_DIR, radius * 1.9)
   keyLight.target.position.copy(center)
   keyLight.target.updateMatrixWorld()
@@ -2278,7 +2312,21 @@ function updateLights(center: THREE.Vector3, radius: number): void {
   fillLight.position.copy(center).addScaledVector(FILL_LIGHT_DIR, radius * 1.6)
   fillLight.target.position.copy(center)
   fillLight.target.updateMatrixWorld()
-  hemiLight.intensity = 1.55
+  hemiLight.intensity = presentation ? 1.95 : 1.55
+  keyLight.intensity = presentation ? 2.9 : 2.55
+  fillLight.intensity = presentation ? 1.15 : 0.95
+  if (rimLight) {
+    rimLight.visible = presentation
+    rimLight.intensity = presentation ? 1.15 : 0
+    if (presentation) {
+      rimLight.position.copy(center).add(
+        new THREE.Vector3(-0.85, 0.55, -1.15).normalize().multiplyScalar(radius * 1.55),
+      )
+      rimLight.target.position.copy(center)
+      rimLight.target.updateMatrixWorld()
+    }
+  }
+  if (renderer) renderer.toneMappingExposure = presentation ? 1.16 : 1.06
 }
 
 // ---------------------------------------------------------------------------
@@ -2308,6 +2356,11 @@ function disposeObjectTree(root: THREE.Object3D): void {
 }
 
 function disposeWorld(): void {
+  if (measureOverlay) {
+    measureOverlay.object.removeFromParent()
+    measureOverlay.dispose()
+    measureOverlay = null
+  }
   if (currentWorld) {
     scene.remove(currentWorld)
     disposeObjectTree(currentWorld)
@@ -2326,7 +2379,40 @@ function disposeWorld(): void {
   terrainGroup = null
   undergroundGroup = null
   helpersGroup = null
+  cloudRuntime = null
+  measureInfo.value = null
+  presentationFrameSource = null
+  presentationFrameSamples = null
 }
+
+watch(() => [props.cloud?.mode, props.cloud?.route, props.cloud?.station, props.cloud?.clip, cloudState(props.cloud)?.measure], () => {
+  cloudRuntime?.update()
+  labelsDirty = true
+})
+// cloud.surface 由页面组异步写入；到达、清空或失败时只替换展示页地下曲面，不重建相机。
+watch(() => [cloudState(props.cloud)?.surface, cloudState(props.cloud)?.surfaceError], () => {
+  cloudRuntime?.refreshSurface()
+  labelsDirty = true
+  // 展示页在等曲面期间先用原始点取景；曲面到达后若用户尚未调整视角，按实际曲面重新精确构图。
+  if (props.presentation && props.cloud && viewMode.value === 'underground' && sceneReady && hasValidSize && !hasUserNavigated) {
+    scheduleFocus('view', false)
+  }
+})
+watch(() => cloudState(props.cloud)?.picks, () => {
+  syncMeasurement()
+}, { deep: true })
+watch(measuring, (on) => {
+  const canvas = canvasRef.value
+  if (canvas) canvas.style.cursor = on ? 'crosshair' : 'grab'
+  labelsDirty = true
+})
+watch(() => props.cloud?.focus, async () => {
+  await nextTick()
+  const row = props.cloud?.row
+  if (!row?.center) return
+  const box = new THREE.Box3().setFromCenterAndSize(toWorld(row.center), new THREE.Vector3(6, 5, 6))
+  applyCameraFocus(box, new THREE.Vector3(row.right[1]+0.18, 0.24, row.right[0]), 0.88, 0.88, true)
+})
 
 function rebuildScene(): void {
   if (!renderer || !mounted) return
@@ -2348,12 +2434,23 @@ function rebuildScene(): void {
   root.add(helpersGroup)
 
   const glowTex = makeGlowTexture()
-  const routeBuild = buildRoutes(data, undergroundGroup, glowTex)
-  routeRuntimes = routeBuild.routes
-  undergroundBounds.copy(routeBuild.bounds)
-  const mainRoute = routeRuntimes.find((item) => item.id === 'R1') ?? routeRuntimes[0] ?? null
+  let mainRoute: RouteRuntime | null = null
+  if (props.cloud) {
+    cloudRuntime = buildCloud(props.cloud, undergroundGroup, {
+      presentation: props.presentation,
+      engineering: props.engineering,
+    })
+    undergroundBounds.setFromPoints(props.cloud.survey.bounds.map(toWorld))
+  } else {
+    const routeBuild = buildRoutes(data, undergroundGroup, glowTex)
+    routeRuntimes = routeBuild.routes
+    undergroundBounds.copy(routeBuild.bounds)
+    mainRoute = routeRuntimes[0] ?? null
+  }
   const parcel = computeParcelSpec(data, mainRoute)
   const portalSpec = computePortalSpec(mainRoute)
+  measureOverlay = createMeasurementOverlay()
+  root.add(measureOverlay.object)
 
   portalRuntime = buildPortal(terrainGroup, portalSpec, glowTex)
   buildGround(terrainGroup, parcel, portalSpec, glowTex)
@@ -2395,11 +2492,19 @@ function rebuildScene(): void {
     controls.minDistance = Math.max(0.65, siteRadius * 0.011)
     controls.maxDistance = Math.max(120, siteRadius * 7.2)
   }
+  syncMeasurement()
   applyVisibility()
   syncHighlights()
   labelsDirty = true
   cameraInitialized = false
   sceneReady = true
+}
+
+function syncMeasurement(): void {
+  const state = cloudState(props.cloud)
+  const picks = props.engineering && !props.presentation && state?.picks ? state.picks : []
+  measureInfo.value = measureOverlay?.update(picks) ?? null
+  labelsDirty = true
 }
 
 // ---------------------------------------------------------------------------
@@ -2408,16 +2513,19 @@ function rebuildScene(): void {
 
 function applyVisibility(): void {
   const mode = viewMode.value
-  const xray = mode === 'panorama' && xrayFocus
+  const presentation = Boolean(props.presentation)
+  const xray = !presentation && mode === 'panorama' && xrayFocus
   xrayMode.value = xray
   if (terrainGroup) terrainGroup.visible = mode !== 'underground' && !xray
   if (undergroundGroup) undergroundGroup.visible = mode !== 'ground'
-  if (helpersGroup) helpersGroup.visible = mode !== 'ground'
+  if (helpersGroup) helpersGroup.visible = !presentation && mode !== 'ground'
+  if (overlay) overlay.visible = !presentation && overlayPointCount > 0
 
   const groundSolid = mode === 'ground'
   for (const layer of slabMaterials) {
     layer.material.transparent = !groundSolid
-    layer.material.opacity = groundSolid ? layer.solidOpacity : layer.glassOpacity
+    const clarity = presentation ? 0.22 : props.cloud ? 0.32 : 1
+    layer.material.opacity = groundSolid ? layer.solidOpacity : layer.glassOpacity * clarity
     layer.material.depthWrite = groundSolid
     layer.material.needsUpdate = true
   }
@@ -2434,6 +2542,7 @@ function syncHighlights(): void {
   const mode = viewMode.value
   const showUnderground = undergroundGroup?.visible ?? mode !== 'ground'
   const showGround = terrainGroup?.visible ?? mode !== 'underground'
+  const presentation = Boolean(props.presentation)
 
   for (const route of routeRuntimes) {
     const on = active.has(route.id)
@@ -2446,7 +2555,7 @@ function syncHighlights(): void {
     route.floorMat.emissive.setHex(on ? ACTIVE_COLOR : 0x000000)
     route.floorMat.emissiveIntensity = on ? 0.14 : 0
     route.highlightMat.opacity = 0.68
-    route.highlightGroup.visible = on && showUnderground
+    route.highlightGroup.visible = on && showUnderground && !presentation
   }
 
   if (portalRuntime) {
@@ -2456,7 +2565,7 @@ function syncHighlights(): void {
     portalRuntime.facadeMat.emissiveIntensity = on ? 0.35 : 0
     portalRuntime.ringMat.emissive.setHex(on ? 0x174a45 : 0x000000)
     portalRuntime.ringMat.emissiveIntensity = on ? 0.32 : 0
-    portalRuntime.highlightGroup.visible = on && showGround
+    portalRuntime.highlightGroup.visible = on && showGround && !presentation
     portalRuntime.halo.scale.setScalar(portalRuntime.haloBase)
     portalRuntime.haloMat.opacity = 0.34
   }
@@ -2513,18 +2622,9 @@ function computeFitDistance(
   return right * 1.022
 }
 
-function applyCameraFocus(
-  box: THREE.Box3,
-  direction: THREE.Vector3,
-  marginX: number,
-  marginY: number,
-  animate: boolean,
-): void {
-  if (!controls || box.isEmpty()) return
-  const target = box.getCenter(new THREE.Vector3())
-  const dir = direction.clone().normalize()
-  const distance = computeFitDistance(box, target, dir, marginX, marginY)
-  const goalPosition = target.clone().addScaledVector(dir, distance)
+function applyCameraGoal(target: THREE.Vector3, goalPosition: THREE.Vector3, animate: boolean): void {
+  if (!controls) return
+  const distance = goalPosition.distanceTo(target)
   camera.near = Math.max(0.055, distance / 650)
   camera.far = Math.max(2200, distance * 28 + siteRadius * 14)
   camera.updateProjectionMatrix()
@@ -2549,6 +2649,184 @@ function applyCameraFocus(
   }
 }
 
+function applyCameraFocus(
+  box: THREE.Box3,
+  direction: THREE.Vector3,
+  marginX: number,
+  marginY: number,
+  animate: boolean,
+): void {
+  if (!controls || box.isEmpty()) return
+  const target = box.getCenter(new THREE.Vector3())
+  const dir = direction.clone().normalize()
+  const distance = computeFitDistance(box, target, dir, marginX, marginY)
+  const goalPosition = target.clone().addScaledVector(dir, distance)
+  applyCameraGoal(target, goalPosition, animate)
+}
+
+function pushFrameSample(values: number[], east: number, north: number, height: number): void {
+  if (!Number.isFinite(east) || !Number.isFinite(north) || !Number.isFinite(height)) return
+  values.push(east, height, north === 0 ? 0 : -north)
+}
+
+function sampleSurfaceFrameVertices(buffer: ArrayBuffer): Float32Array | null {
+  if (buffer.byteLength < 8) return null
+  const view = new DataView(buffer)
+  const vertexCount = view.getUint32(0, true)
+  const triangleCount = view.getUint32(4, true)
+  if (vertexCount === 0 || triangleCount === 0) return null
+  const expected = 8 + vertexCount * 12 + triangleCount * 12
+  if (!Number.isSafeInteger(expected) || buffer.byteLength !== expected) return null
+  const positions = new Float32Array(buffer, 8, vertexCount * 3)
+  const stride = Math.max(1, Math.ceil(vertexCount / PRESENTATION_FRAME_SAMPLE_LIMIT))
+  const values: number[] = []
+  for (let index = 0; index < vertexCount; index += stride) {
+    const offset = index * 3
+    pushFrameSample(values, positions[offset]!, positions[offset + 1]!, positions[offset + 2]!)
+  }
+  if ((vertexCount - 1) % stride !== 0) {
+    const offset = (vertexCount - 1) * 3
+    pushFrameSample(values, positions[offset]!, positions[offset + 1]!, positions[offset + 2]!)
+  }
+  return values.length >= 9 ? new Float32Array(values) : null
+}
+
+function sampleCloudFrameVertices(cloud: NonNullable<typeof props.cloud>): Float32Array | null {
+  const total = Math.min(cloud.survey.count, Math.floor(cloud.buffer.byteLength / 16))
+  if (total <= 0) return null
+  const coords = new Float32Array(cloud.buffer, 0, total * 4)
+  const stride = Math.max(1, Math.ceil(total / PRESENTATION_FRAME_SAMPLE_LIMIT))
+  const values: number[] = []
+  for (let index = 0; index < total; index += stride) {
+    const offset = index * 4
+    pushFrameSample(values, coords[offset]!, coords[offset + 1]!, coords[offset + 2]!)
+  }
+  if ((total - 1) % stride !== 0) {
+    const offset = (total - 1) * 4
+    pushFrameSample(values, coords[offset]!, coords[offset + 1]!, coords[offset + 2]!)
+  }
+  return values.length >= 9 ? new Float32Array(values) : null
+}
+
+/** 展示页地下视角取景：优先实际连续曲面的抽样顶点，曲面未到达/失败时退回原始点。 */
+function collectPresentationFrameSamples(): Float32Array | null {
+  const cloud = props.cloud
+  if (!cloud) return null
+  const state = cloudState(cloud)
+  const surface = !state?.surfaceError && state?.surface instanceof ArrayBuffer ? state.surface : null
+  const source = surface ?? cloud.buffer
+  if (presentationFrameSamples && presentationFrameSource === source) return presentationFrameSamples
+  let samples: Float32Array | null = surface ? sampleSurfaceFrameVertices(surface) : null
+  if (!samples) samples = sampleCloudFrameVertices(cloud)
+  presentationFrameSource = source
+  presentationFrameSamples = samples
+  return samples
+}
+
+interface PresentationUndergroundFrame {
+  target: THREE.Vector3
+  direction: THREE.Vector3
+  distance: number
+}
+
+/**
+ * 不用包含大量空角的包围盒，而是把实际几何的抽样顶点逐点投影到最终透视相机，
+ * 反复居中并二分求最小相机距离，让画面在宽高两个方向都落在 margin 内。
+ */
+function computePresentationUndergroundFrame(): PresentationUndergroundFrame | null {
+  const samples = collectPresentationFrameSamples()
+  if (!samples || samples.length < 9) return null
+  const bounds = new THREE.Box3()
+  const point = new THREE.Vector3()
+  for (let index = 0; index < samples.length; index += 3) {
+    point.set(samples[index]!, samples[index + 1]!, samples[index + 2]!)
+    bounds.expandByPoint(point)
+  }
+  if (bounds.isEmpty()) return null
+  const target = bounds.getCenter(new THREE.Vector3())
+  const radius = Math.max(0.5, bounds.getSize(new THREE.Vector3()).length() / 2)
+  const direction = PRESENTATION_UNDERGROUND_DIR.clone()
+  const margin = PRESENTATION_FRAME_MARGIN
+  const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)
+  const aspect = camera.aspect
+  const viewProjection = new THREE.Matrix4()
+
+  const projectBounds = (distance: number): { minX: number; maxX: number; minY: number; maxY: number } | null => {
+    fitCamera.fov = camera.fov
+    fitCamera.aspect = aspect
+    fitCamera.up.copy(camera.up)
+    fitCamera.near = Math.max(0.02, distance / 1500)
+    fitCamera.far = Math.max(1200, distance * 24 + radius * 60)
+    fitCamera.position.copy(target).addScaledVector(direction, distance)
+    fitCamera.updateProjectionMatrix()
+    fitCamera.lookAt(target)
+    fitCamera.updateMatrixWorld(true)
+    viewProjection.multiplyMatrices(fitCamera.projectionMatrix, fitCamera.matrixWorldInverse)
+    const e = viewProjection.elements
+    let minX = Number.POSITIVE_INFINITY
+    let maxX = Number.NEGATIVE_INFINITY
+    let minY = Number.POSITIVE_INFINITY
+    let maxY = Number.NEGATIVE_INFINITY
+    for (let index = 0; index < samples.length; index += 3) {
+      const x = samples[index]!
+      const y = samples[index + 1]!
+      const z = samples[index + 2]!
+      const w = e[3]! * x + e[7]! * y + e[11]! * z + e[15]!
+      if (!(w > 1e-6)) return null
+      const ndcX = (e[0]! * x + e[4]! * y + e[8]! * z + e[12]!) / w
+      const ndcY = (e[1]! * x + e[5]! * y + e[9]! * z + e[13]!) / w
+      const ndcZ = (e[2]! * x + e[6]! * y + e[10]! * z + e[14]!) / w
+      if (!(ndcZ >= -1 && ndcZ <= 1)) return null
+      if (ndcX < minX) minX = ndcX
+      if (ndcX > maxX) maxX = ndcX
+      if (ndcY < minY) minY = ndcY
+      if (ndcY > maxY) maxY = ndcY
+    }
+    return { minX, maxX, minY, maxY }
+  }
+
+  const fits = (distance: number): boolean => {
+    const projected = projectBounds(distance)
+    return projected !== null &&
+      Math.abs(projected.minX) <= margin && Math.abs(projected.maxX) <= margin &&
+      Math.abs(projected.minY) <= margin && Math.abs(projected.maxY) <= margin
+  }
+
+  const solveDistance = (): number | null => {
+    let low = 0
+    let high = Math.max(1, radius * 2 + 1)
+    for (let guard = 0; guard < 40 && !fits(high); guard += 1) high *= 2
+    if (!fits(high)) return null
+    for (let step = 0; step < 26; step += 1) {
+      const mid = (low + high) / 2
+      if (fits(mid)) high = mid
+      else low = mid
+    }
+    return high
+  }
+
+  let distance = 0
+  const right = new THREE.Vector3()
+  const up = new THREE.Vector3()
+  for (let pass = 0; pass < 6; pass += 1) {
+    const solved = solveDistance()
+    if (solved === null) return null
+    distance = solved
+    const projected = projectBounds(distance)
+    if (!projected) return null
+    const centerX = (projected.minX + projected.maxX) / 2
+    const centerY = (projected.minY + projected.maxY) / 2
+    if (Math.abs(centerX) < 0.0005 && Math.abs(centerY) < 0.0005) break
+    right.setFromMatrixColumn(fitCamera.matrixWorld, 0).normalize()
+    up.setFromMatrixColumn(fitCamera.matrixWorld, 1).normalize()
+    target.addScaledVector(right, centerX * distance * tanHalfFov * aspect)
+    target.addScaledVector(up, centerY * distance * tanHalfFov)
+  }
+  const finalDistance = solveDistance()
+  if (finalDistance !== null) distance = finalDistance
+  return { target, direction, distance }
+}
+
 function fitViewOnly(animate: boolean): void {
   lastCameraRequest = 'view'
   if (xrayFocus) {
@@ -2557,11 +2835,22 @@ function fitViewOnly(animate: boolean): void {
     syncHighlights()
   }
   const mode = viewMode.value
+  if (props.presentation && props.cloud && mode === 'underground') {
+    const frame = computePresentationUndergroundFrame()
+    if (frame) {
+      applyCameraGoal(
+        frame.target,
+        frame.target.clone().addScaledVector(frame.direction, frame.distance),
+        animate,
+      )
+      return
+    }
+  }
   const compact = isCompact.value
   let box = siteBox.clone()
   let dir = PANORAMA_DIR.clone()
-  let marginX = compact ? 0.9 : 0.79
-  let marginY = compact ? 0.88 : 0.82
+  let marginX = props.cloud ? 0.93 : compact ? 0.9 : 0.79
+  let marginY = props.cloud ? 0.91 : compact ? 0.88 : 0.82
   if (mode === 'ground' && portalRuntime) {
     box = portalRuntime.spec.groundFocusBox.clone()
     dir = GROUND_DIR.clone()
@@ -2569,8 +2858,12 @@ function fitViewOnly(animate: boolean): void {
     marginY = compact ? 0.85 : 0.81
   } else if (mode === 'underground' && !undergroundBounds.isEmpty()) {
     box = undergroundBounds.clone()
-    dir = UNDERGROUND_DIR.clone()
-    marginX = compact ? 0.9 : 0.8
+    dir = props.cloud
+      ? props.presentation
+        ? PRESENTATION_UNDERGROUND_DIR.clone()
+        : new THREE.Vector3(0.9, 1.45, 0.4)
+      : UNDERGROUND_DIR.clone()
+    marginX = props.presentation ? 0.9 : props.cloud ? 0.93 : compact ? 0.9 : 0.8
     marginY = compact ? 0.87 : 0.83
   }
   applyCameraFocus(box, dir, marginX, marginY, animate)
@@ -2612,6 +2905,7 @@ function focusTargetsOrView(animate: boolean): void {
   lastCameraRequest = 'targets'
   const ids = visibleTargetIds.value
   const nextXray =
+    !props.presentation &&
     viewMode.value === 'panorama' &&
     ids.length > 0 &&
     ids.every(
@@ -2686,6 +2980,7 @@ function rectsOverlap(a: ScreenRect, b: ScreenRect, padding: number): boolean {
 
 function layoutLabels(): void {
   labelsDirty = false
+  if (props.presentation) return
   const root = rootRef.value
   if (!root) return
   const width = stageSize.width
@@ -2796,6 +3091,94 @@ function layoutLabels(): void {
   }
 }
 
+const measureProjection = new THREE.Vector3()
+
+function layoutMeasureLabel(): void {
+  const element = measureLabelRef.value
+  if (!element) return
+  const info = measureInfo.value
+  if (!info || props.presentation || !undergroundGroup?.visible) {
+    element.style.display = 'none'
+    return
+  }
+  let midX = 0
+  let midY = 0
+  let dx = 0
+  let dy = 0
+  let haveEndpoints = false
+  const picks = cloudState(props.cloud)?.picks
+  if (picks && picks.length >= 2) {
+    measureProjection
+      .set(picks[0]![0], picks[0]![2], picks[0]![1] === 0 ? 0 : -picks[0]![1])
+      .project(camera)
+    const z1 = measureProjection.z
+    const x1 = (measureProjection.x * 0.5 + 0.5) * stageSize.width
+    const y1 = (-measureProjection.y * 0.5 + 0.5) * stageSize.height
+    measureProjection
+      .set(picks[1]![0], picks[1]![2], picks[1]![1] === 0 ? 0 : -picks[1]![1])
+      .project(camera)
+    const z2 = measureProjection.z
+    const x2 = (measureProjection.x * 0.5 + 0.5) * stageSize.width
+    const y2 = (-measureProjection.y * 0.5 + 0.5) * stageSize.height
+    if (z1 >= -1 && z1 <= 1 && z2 >= -1 && z2 <= 1) {
+      midX = (x1 + x2) / 2
+      midY = (y1 + y2) / 2
+      dx = x2 - x1
+      dy = y2 - y1
+      haveEndpoints = true
+    }
+  }
+  if (!haveEndpoints) {
+    measureProjection.set(info.midpoint[0], info.midpoint[1], info.midpoint[2]).project(camera)
+    if (measureProjection.z < -1 || measureProjection.z > 1) {
+      element.style.display = 'none'
+      return
+    }
+    midX = (measureProjection.x * 0.5 + 0.5) * stageSize.width
+    midY = (-measureProjection.y * 0.5 + 0.5) * stageSize.height
+  }
+  element.style.display = 'inline-flex'
+  const width = element.offsetWidth || 104
+  const height = element.offsetHeight || 26
+  const pad = 8
+  const gap = 10
+  const nearVertical = Math.abs(dy) >= Math.abs(dx)
+  let candidates: Array<[number, number]>
+  if (nearVertical) {
+    const slope = Math.abs(dy) > 1e-6 ? Math.abs(dx / dy) : 0
+    const offset = gap + slope * Math.min(height / 2, Math.abs(dy) / 2)
+    candidates = [
+      [midX + offset, midY - height / 2],
+      [midX - offset - width, midY - height / 2],
+    ]
+  } else {
+    const slope = Math.abs(dx) > 1e-6 ? Math.abs(dy / dx) : 0
+    const offset = gap + slope * Math.min(width / 2, Math.abs(dx) / 2)
+    candidates = [
+      [midX - width / 2, midY - offset - height],
+      [midX - width / 2, midY + offset],
+    ]
+  }
+  const fits = ([left, top]: [number, number]): boolean =>
+    left >= pad && top >= pad &&
+    left + width <= stageSize.width - pad && top + height <= stageSize.height - pad
+  const overflow = ([left, top]: [number, number]): number =>
+    Math.max(0, pad - left) + Math.max(0, left + width - (stageSize.width - pad)) +
+    Math.max(0, pad - top) + Math.max(0, top + height - (stageSize.height - pad))
+  let chosen = candidates[0]!
+  if (!fits(candidates[0]!)) {
+    chosen = fits(candidates[1]!) || overflow(candidates[1]!) < overflow(candidates[0]!)
+      ? candidates[1]!
+      : candidates[0]!
+  }
+  const maxLeft = Math.max(pad, stageSize.width - pad - width)
+  const maxTop = Math.max(pad, stageSize.height - pad - height)
+  const left = Math.min(Math.max(chosen[0], pad), maxLeft)
+  const top = Math.min(Math.max(chosen[1], pad), maxTop)
+  element.style.left = `${left.toFixed(1)}px`
+  element.style.top = `${top.toFixed(1)}px`
+}
+
 const compassInverse = new THREE.Quaternion()
 const compassDirection = new THREE.Vector3()
 
@@ -2847,11 +3230,76 @@ function onCanvasPointerDown(event: PointerEvent): void {
   pointerStart = { x: event.clientX, y: event.clientY, id: event.pointerId, button: event.button }
 }
 
+function measurementOccluders(): THREE.Object3D[] {
+  // 全景里地块是透明的，不写入深度，不挡视线；实心地面视角才把地块和盖板当作遮挡物。
+  // 拱门等实心地面建筑在可见时始终参与遮挡测试。
+  if (!terrainGroup?.visible) return []
+  const result: THREE.Object3D[] = []
+  if (viewMode.value === 'ground' && !xrayFocus) {
+    for (const mesh of slabMeshes) if (mesh.visible) result.push(mesh)
+    if (groundLid?.visible) result.push(groundLid)
+  }
+  for (const object of pickables) {
+    if (object.userData.pickId === 'portal' && object !== portalRuntime?.occluder && object.visible) {
+      result.push(object)
+    }
+  }
+  return result
+}
+
+/** 量测模式下的一次点击：只吸附当前可见的原始 LAS 点，绝不拾取补面、辅助线或示例模型。 */
+function measureAt(event: PointerEvent): boolean {
+  if (!measuring.value || !props.cloud) return false
+  const state = cloudState(props.cloud)!
+  const canvas = canvasRef.value
+  if (!canvas) return true
+  if (!undergroundGroup?.visible) {
+    state.pickHint = '当前视角未显示原始点云，请切换到地下或全景后量测'
+    return true
+  }
+  if (props.cloud.mode === '模型') {
+    state.pickHint = '模型模式不拾取补面，请切换到高程或原色点云'
+    return true
+  }
+  const rect = canvas.getBoundingClientRect()
+  if (rect.width < 1 || rect.height < 1) return true
+  camera.updateMatrixWorld()
+  const index = pickCloudPoint({
+    buffer: props.cloud.buffer,
+    count: props.cloud.survey.count,
+    camera,
+    width: rect.width,
+    height: rect.height,
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top,
+    radius: 14,
+    pointSize: CLOUD_POINT_SIZE,
+    pixelRatio: renderer?.getPixelRatio() ?? (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1),
+    clippingPlanes: cloudClippingPlanes(props.cloud),
+    occluders: measurementOccluders(),
+    raycaster,
+  })
+  if (index === null) {
+    state.pickHint = '未命中可见的原始点，请靠近点云重试'
+    return true
+  }
+  const picked = pointLocalCoordinates(props.cloud.buffer, index)
+  const next = appendPick(state.picks ?? [], picked)
+  state.picks = next
+  state.pickHint = next.length === 1
+    ? '已吸附原始点 1/2，请选择下一点'
+    : '已吸附原始点 2/2，继续点击将重新开始'
+  labelsDirty = true
+  return true
+}
+
 function onCanvasPointerUp(event: PointerEvent): void {
   const start = pointerStart
   pointerStart = null
   if (!start || start.id !== event.pointerId || event.button !== 0) return
   if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6) return
+  if (props.presentation) return
+  if (measureAt(event)) return
   const id = pickFromEvent(event)
   if (id) chooseTarget(id)
 }
@@ -2859,6 +3307,14 @@ function onCanvasPointerUp(event: PointerEvent): void {
 function onCanvasPointerMove(event: PointerEvent): void {
   const canvas = canvasRef.value
   if (!canvas || event.pointerType !== 'mouse' || event.buttons !== 0) return
+  if (measuring.value) {
+    canvas.style.cursor = 'crosshair'
+    return
+  }
+  if (props.presentation) {
+    canvas.style.cursor = 'grab'
+    return
+  }
   const id = pickFromEvent(event)
   canvas.style.cursor = id ? 'pointer' : 'grab'
 }
@@ -2868,6 +3324,7 @@ function onCanvasPointerLeave(): void {
 }
 
 function resetView(): void {
+  if (props.cloud) props.cloud.clip = false
   localPicked.value = ''
   syncHighlights()
   labelsDirty = true
@@ -2933,13 +3390,18 @@ function renderFrame(now: number): void {
   } else {
     controls.update()
   }
+  if (props.cloud && !labelsDirty && !cameraTween) return
   updateCompass()
-  if (labelsDirty) layoutLabels()
+  if (labelsDirty) {
+    layoutLabels()
+    layoutMeasureLabel()
+  }
   renderer.render(scene, camera)
 }
 
 let lastPropsView = props.view
 let lastPropsTargets = sanitizeTargets(props.targets)
+let overlayPointCount = 0
 
 const overlay = new THREE.Points(
   new THREE.BufferGeometry(),
@@ -2957,7 +3419,9 @@ watch(() => props.points, (points) => {
   overlay.geometry.dispose()
   overlay.geometry = new THREE.BufferGeometry().setFromPoints(positions)
   overlay.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
-  overlay.visible = points.length > 0
+  overlayPointCount = points.length
+  overlay.visible = !props.presentation && overlayPointCount > 0
+  labelsDirty = true
 }, { immediate: true })
 onBeforeUnmount(() => {
   overlay.geometry.dispose()
@@ -3009,6 +3473,7 @@ onMounted(async () => {
     instance.toneMappingExposure = 1.06
     instance.shadowMap.enabled = true
     instance.shadowMap.type = THREE.PCFShadowMap
+    instance.localClippingEnabled = !!props.cloud
     renderer = instance
   } catch (error) {
     webglError.value = '当前环境无法创建三维视图，请启用 WebGL 或硬件加速后重试。'
@@ -3092,24 +3557,39 @@ defineExpose({ resetView })
   <section
     ref="rootRef"
     class="mine-scene"
-    :class="{ 'is-compact': isCompact }"
+    :class="{ 'is-compact': isCompact, 'is-presentation': presentation, 'is-measuring': measuring }"
     aria-label="模拟矿井三维空间场景"
   >
     <canvas
       ref="canvasRef"
       class="mine-canvas"
       role="img"
-      aria-label="模拟矿井三维示意模型：地面混凝土拱门、地块草木与地下拱形巷道。可拖动旋转、滚轮缩放，并点击巷道或拱门选择对象。"
+      :aria-label="presentation
+        ? '三维展示：透明地表下的连续巷道曲面，可拖动旋转、滚轮缩放或复位视角。'
+        : measuring
+          ? '点云量测：左键点击当前可见的原始 LAS 点，拖动旋转视角，滚轮缩放。'
+          : '模拟矿井三维示意模型：地面混凝土拱门、地块草木与地下拱形巷道。可拖动旋转、滚轮缩放，并点击巷道或拱门选择对象。'"
     ></canvas>
 
     <aside
-      v-if="!webglError"
+      v-if="!webglError && !presentation"
       class="legend-card"
       data-ui-block
       aria-label="场景图例"
     >
-      <div class="legend-head">图例</div>
-      <ul class="legend-list">
+      <template v-if="cloud">
+        <div class="legend-head">{{ view === '地面' ? '地表示例' : cloud.segment.name }}</div>
+        <template v-if="view !== '地面'">
+          <div v-if="cloud.mode === '高程'" class="scale"></div>
+          <div v-if="cloud.mode === '高程'" class="range">
+            <span>{{ cloud.survey.minimum.toFixed(1) }} m</span>
+            <span>{{ cloud.survey.maximum.toFixed(1) }} m</span>
+          </div>
+          <p class="ring-label">{{ cloud.row.center ? '●' : '缺测' }}　断面 {{ cloud.station }} m</p>
+        </template>
+      </template>
+      <div v-else class="legend-head">图例</div>
+      <ul v-if="!cloud" class="legend-list">
         <li v-for="route in routeLegend" :key="route.id">
           <span class="legend-swatch legend-swatch--route" :style="{ color: route.color }"></span>
           <span>{{ route.id }} {{ route.name }}</span>
@@ -3134,19 +3614,23 @@ defineExpose({ resetView })
       </button>
     </div>
 
-    <button
-      v-for="label in labelDefs"
-      :key="label.id"
-      type="button"
-      class="mine-label"
-      :class="{ 'is-active': isTarget(label.id) }"
-      :style="{ '--tone': label.color }"
-      :data-mine-label="label.id"
-      :aria-label="`定位到${displayLabelText(label)}`"
-      @click="chooseTarget(label.id)"
-    >
-      <span class="label-text">{{ displayLabelText(label) }}</span>
-    </button>
+    <template v-if="!presentation">
+      <button
+        v-for="label in labelDefs"
+        :key="label.id"
+        type="button"
+        class="mine-label"
+        :class="{ 'is-active': isTarget(label.id) }"
+        :style="{ '--tone': label.color }"
+        :data-mine-label="label.id"
+        :aria-label="`定位到${displayLabelText(label)}`"
+        @click="chooseTarget(label.id)"
+      >
+        <span class="label-text">{{ displayLabelText(label) }}</span>
+      </button>
+    </template>
+
+    <div v-if="!presentation" ref="measureLabelRef" class="measure-label" data-ui-block aria-live="polite">{{ measureInfo?.text ?? '' }}</div>
 
     <div v-if="webglError" class="webgl-error" role="alert" data-ui-block>
       <span class="state-icon state-icon--warn" aria-hidden="true"><UiIcon name="warning" :size="22" /></span>
@@ -3158,6 +3642,10 @@ defineExpose({ resetView })
 </template>
 
 <style scoped>
+.scale { height: 5px; width: 100%; background: linear-gradient(to right,#2653b2,#45c7ee,#54dfb4,#f3d974,#f8844a); }
+.range { display:flex; justify-content:space-between; margin-top: 4px; font-size: var(--font-xs); }
+.ring-label { color: var(--amber); margin-top: 8px; font-size: var(--font-xs); }
+
 .mine-scene {
   position: relative;
   width: 100%;
@@ -3175,6 +3663,12 @@ defineExpose({ resetView })
   user-select: none;
   -webkit-font-smoothing: antialiased;
   background: #0b0d0f;
+}
+
+.mine-scene.is-presentation {
+  background:
+    radial-gradient(ellipse at 52% 42%, rgba(31, 72, 84, 0.5), rgba(11, 13, 15, 0) 62%),
+    linear-gradient(180deg, #10181d 0%, #090d11 100%);
 }
 
 .mine-scene *,
@@ -3197,6 +3691,40 @@ defineExpose({ resetView })
 
 .mine-canvas:active {
   cursor: grabbing !important;
+}
+
+.is-measuring .mine-canvas {
+  cursor: crosshair;
+}
+
+.measure-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 7;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid rgba(255, 209, 102, 0.55);
+  border-radius: var(--radius-sm);
+  background: rgba(20, 16, 8, 0.92);
+  color: #ffe6a8;
+  font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.measure-label::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #ffd166;
+  content: "";
 }
 
 .legend-card {
