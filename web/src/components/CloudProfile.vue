@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-const props = defineProps<{ outline: number[][]; samples: number[][]; reference: number[][]; deviation: boolean }>()
+const props = defineProps<{
+  outline: number[][]
+  samples: number[][]
+  reference: number[][]
+  deviation: boolean
+  projection?: readonly [number, number] | null
+}>()
 
 type Point = readonly [number, number]
 type TickAnchor = 'start' | 'middle' | 'end'
@@ -34,6 +40,12 @@ function toPoints(rows: number[][]): Point[] {
     }
   }
   return points
+}
+
+function toProjection(raw: readonly [number, number] | null | undefined): Point | null {
+  if (!raw) return null
+  const [x, z] = raw
+  return Number.isFinite(x) && Number.isFinite(z) ? [x, z] : null
 }
 
 function niceStep(span: number): number {
@@ -81,11 +93,13 @@ function xLabelAnchor(label: string, position: number): TickAnchor {
 const outlinePoints = computed(() => toPoints(props.outline))
 const samplePoints = computed(() => toPoints(props.samples))
 const referencePoints = computed(() => toPoints(props.reference))
+const projectionPoint = computed<Point | null>(() => toProjection(props.projection))
 const hasVisibleData = computed(
   () =>
     outlinePoints.value.length > 0 ||
     samplePoints.value.length > 0 ||
-    (props.deviation && referencePoints.value.length > 0),
+    (props.deviation && referencePoints.value.length > 0) ||
+    projectionPoint.value !== null,
 )
 
 const chart = computed(() => {
@@ -94,8 +108,10 @@ const chart = computed(() => {
   const outline = outlinePoints.value
   const samples = samplePoints.value
   const reference = referencePoints.value
+  const projection = projectionPoint.value
   // 参考环也参与公共范围计算，切换 deviation 时坐标比例不跳动。
-  const extent = [...outline, ...samples, ...reference]
+  // 投影点只参与视图范围，不并入真实散点、轮廓或计量。
+  const extent = [...outline, ...samples, ...reference, ...(projection ? [projection] : [])]
 
   let minX = Infinity
   let maxX = -Infinity
@@ -128,6 +144,28 @@ const chart = computed(() => {
   const toPolygon = (points: readonly Point[]) =>
     points.map(([x, z]) => `${xAt(x).toFixed(2)},${yAt(z).toFixed(2)}`).join(' ')
 
+  let projectionMarker: {
+    cx: number
+    cy: number
+    labelX: number
+    labelY: number
+    anchor: 'start' | 'end'
+  } | null = null
+  if (projection) {
+    const cx = xAt(projection[0])
+    const cy = yAt(projection[1])
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      const onLeft = cx > PLOT_RIGHT - 26
+      projectionMarker = {
+        cx,
+        cy,
+        labelX: cx + (onLeft ? -7 : 7),
+        labelY: cy < PLOT_TOP + 12 ? cy + 12 : cy - 6,
+        anchor: onLeft ? 'end' : 'start',
+      }
+    }
+  }
+
   const xTicks: Tick[] = buildTicks(viewMinX, viewMaxX, niceStep(viewMaxX - viewMinX)).map(
     (tick, index) => {
       const position = xAt(tick.value)
@@ -156,6 +194,7 @@ const chart = computed(() => {
     samples: samples.map(([x, z]) => ({ cx: xAt(x), cy: yAt(z) })),
     outlinePolygon: outline.length > 0 ? toPolygon(outline) : '',
     referencePolygon: props.deviation && reference.length > 0 ? toPolygon(reference) : '',
+    projection: projectionMarker,
   }
 })
 </script>
@@ -275,6 +314,31 @@ const chart = computed(() => {
         class="outline-ring"
         :points="chart.outlinePolygon"
       />
+      <g
+        v-if="chart.projection"
+        class="section-projection"
+        data-section-projection
+        aria-label="所点击原始点在断面上的投影"
+      >
+        <circle
+          class="projection-halo"
+          :cx="chart.projection.cx"
+          :cy="chart.projection.cy"
+          r="5.6"
+        />
+        <circle
+          class="projection-dot"
+          :cx="chart.projection.cx"
+          :cy="chart.projection.cy"
+          r="2.7"
+        />
+        <text
+          class="projection-label"
+          :x="chart.projection.labelX"
+          :y="chart.projection.labelY"
+          :text-anchor="chart.projection.anchor"
+        >投影</text>
+      </g>
     </svg>
 
     <div v-else class="profile-empty" role="status">
@@ -388,6 +452,29 @@ const chart = computed(() => {
 .sample-point {
   fill: var(--profile-sample);
   fill-opacity: 0.74;
+}
+
+.projection-halo {
+  fill: rgba(255, 209, 102, 0.2);
+  stroke: rgba(255, 209, 102, 0.78);
+  stroke-width: 1;
+}
+
+.projection-dot {
+  fill: #ffd166;
+  stroke: #201808;
+  stroke-width: 1.1;
+}
+
+.projection-label {
+  fill: #ffe6a8;
+  stroke: rgba(13, 19, 23, 0.92);
+  stroke-width: 2.4px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .profile-empty {

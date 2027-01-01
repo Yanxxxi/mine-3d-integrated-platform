@@ -10,6 +10,7 @@ import ModuleNav, { type Workspace } from './components/ModuleNav.vue'
 import CloudPanel from './components/CloudPanel.vue'
 import { loadCloud, loadSurface, type Cloud } from './cloud'
 import { stopMeasure } from './measure'
+import { stopSectionSelection } from './cloudSectionSelection'
 
 const cloud = shallowRef<Cloud>()
 const cloudStatus = ref('正在读取井巷点云…')
@@ -75,7 +76,10 @@ onBeforeUnmount(() => {
   surfaceAbort?.abort()
 })
 watch(active, (next, previous) => {
-  if (previous === 'cloud' && next !== 'cloud' && cloud.value) stopMeasure(cloud.value)
+  if (previous === 'cloud' && next !== 'cloud' && cloud.value) {
+    stopMeasure(cloud.value)
+    stopSectionSelection(cloud.value)
+  }
 })
 
 const views = ['全景', '地面', '地下']
@@ -172,10 +176,6 @@ onBeforeUnmount(() => controller?.abort())
   <header>
     <UiIcon name="arch" :size="25" />
     <h1>矿井空间信息平台</h1>
-
-    <nav v-if="active === 'presentation'" aria-label="场景视角">
-      <button v-for="item in views" :key="item" :aria-pressed="view === item" @click="view = item">{{ item }}</button>
-    </nav>
     <span class="badge">{{ badge }}</span>
   </header>
   <main>
@@ -185,7 +185,15 @@ onBeforeUnmount(() => controller?.abort())
       <SceneBoundary>
         <MineScene :key="sceneKey" :cloud="active === 'presentation' || active === 'cloud' ? cloud : undefined"
           :points="active === 'presentation' || active === 'cloud' ? [] : result?.data.points ?? []"
-          :targets="[]" :view="sceneView" :presentation="active === 'presentation'" :engineering="active === 'cloud'" />
+          :targets="[]" :view="sceneView" :presentation="active === 'presentation'" :engineering="active === 'cloud'">
+          <template #view-controls>
+            <nav v-if="active === 'presentation'" class="view-switch" aria-label="场景视角"
+              @pointerdown.stop @click.stop>
+              <button v-for="item in views" :key="item" type="button" :aria-pressed="view === item"
+                @click="view = item">{{ item }}</button>
+            </nav>
+          </template>
+        </MineScene>
       </SceneBoundary>
       <div v-if="active === 'presentation'" class="stage-notes">
         <p v-if="cloudStatus" class="stage-note" :class="{ 'is-error': !cloudBusy }" :role="cloudBusy ? 'status' : 'alert'">{{ cloudStatus }}</p>
@@ -269,7 +277,7 @@ onBeforeUnmount(() => controller?.abort())
 .importer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
 .importer p { margin-top: 6px; }
 .status { margin-top: 16px; }
-header nav, button, .row, .actions, label { display: flex; align-items: center; gap: 8px; }
+button, .row, .actions, label { display: flex; align-items: center; gap: 8px; }
 .workbench { height: 100%; --columns: var(--nav-width) minmax(0,1fr) 364px; --nav-width: 164px; }
 .workbench.compact { --nav-width: 62px; }
 .workbench.presentation { --columns: var(--nav-width) minmax(0,1fr); }
@@ -280,7 +288,19 @@ header > svg { grid-area: 1 / 1; margin-left: 18px; }
 h1 { grid-area: 1 / 1 / 2 / 3; margin-left: 52px; width: fit-content; font-size: var(--font-lg); }
 h2 { font-size: var(--font-md); }
 .badge { grid-area: 1 / 3; justify-self: end; margin-right: 20px; color: var(--amber); font-size: var(--font-xs); }
-header nav { grid-area: 1 / 2; justify-self: center; gap: 4px; }
+.view-switch {
+  display: flex; align-items: center; gap: 2px; padding: 3px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: rgba(15, 17, 19, 0.94);
+}
+.view-switch button {
+  height: 30px; padding: 0 10px; border-color: transparent; border-radius: 6px;
+  background: transparent; color: var(--text-2); font-size: var(--font-xs); font-weight: 500;
+  line-height: 1; white-space: nowrap;
+}
+.view-switch button:hover:enabled:not([aria-pressed=true]) { border-color: transparent; background: var(--surface-soft); color: var(--text-1); }
+.view-switch button[aria-pressed=true],
+.view-switch button[aria-pressed=true]:hover:enabled { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
 button, textarea, select {
   background: var(--surface-raised); border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm); padding: 7px 12px;
@@ -302,6 +322,13 @@ main { height: calc(100% - 58px); grid-template-rows: minmax(0,1fr); }
 }
 .stage-note.is-error { border-color: rgba(255, 189, 105, 0.3); color: var(--amber); }
 .stage-note button { pointer-events: auto; padding: 4px 9px; font-size: var(--font-xs); }
+/* 展示页右下角让出视角/指南针/复位控件的宽度；窄屏折成两排后只需更小的让位。 */
+@media (max-width: 1100px) {
+  .stage-notes { max-width: min(520px, calc(100% - 360px)); }
+}
+@media (max-width: 924px) {
+  .stage-notes { max-width: min(520px, calc(100% - 190px)); }
+}
 .sidebar { overflow: auto; padding: 0 20px; background: var(--surface); border-left: 1px solid var(--line); overflow-wrap: anywhere; }
 section { padding: 20px 0; display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
 section + section { border-top: 1px solid var(--line); }

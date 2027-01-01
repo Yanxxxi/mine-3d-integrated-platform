@@ -55,7 +55,8 @@ function fakeCloud(overrides: Record<string, unknown> = {}): Cloud {
   const cloud: Record<string, unknown> = {
     survey, buffer: pointsBuffer([[0, 0, -3], [1, 1, -2], [2, 2, -1]]),
     query: '?dataset_id=test', route: 0, station: 0, clip: false, mode: '高程', focus: 0,
-    surface: null, surfaceError: '', measure: false, picks: [], pickHint: '',
+    surface: null, surfaceError: '', measure: false, measureMode: 'distance', measureLabel: '', volumeRange: [],
+    picks: [], pickHint: '',
   }
   Object.assign(cloud, overrides)
   Object.defineProperties(cloud, {
@@ -185,6 +186,13 @@ test('工程页保留原始点、工程断面模型、定位环线与剖切；�
   runtime.update()
   assert.equal(marker.visible, true)
   assert.ok(marker.geometry.getAttribute('position'))
+  // 选择断面工具改用细线轮廓，粗黄断面环暂时隐藏；退出后恢复。
+  state.selectingSection = true
+  runtime.update()
+  assert.equal(marker.visible, false)
+  state.selectingSection = false
+  runtime.update()
+  assert.equal(marker.visible, true)
   cloud.clip = false
   runtime.update()
 
@@ -192,4 +200,29 @@ test('工程页保留原始点、工程断面模型、定位环线与剖切；�
   runtime.refreshSurface()
   assert.equal(root.getObjectByName('三维展示连续曲面'), undefined)
   assert.equal(models.length, 1)
+})
+
+test('场景状态适配器透传页面维护的量测模式、标签与体积选段', () => {
+  const cloud = fakeCloud()
+  const state = cloudState(cloud)!
+  assert.equal(state.measureMode, 'distance')
+  assert.equal(state.measureLabel, '')
+  assert.deepEqual(state.volumeRange, [])
+  state.measure = true
+  state.measureMode = 'volume'
+  state.measureLabel = '方量 2.500 m³'
+  state.volumeRange = [1, 3]
+  assert.equal(cloudState(cloud), state)
+  assert.equal(cloudState(cloud)?.measureMode, 'volume')
+  assert.equal(cloudState(cloud)?.measureLabel, '方量 2.500 m³')
+  assert.deepEqual(cloudState(cloud)?.volumeRange, [1, 3])
+  state.selectingSection = true
+  state.sectionHint = '未命中可见的原始点，请靠近点云重试'
+  state.sectionPick = { route: 1, station: 2, point: [1, 2, 3], index: 7 }
+  assert.equal(cloudState(cloud)?.selectingSection, true)
+  assert.equal(cloudState(cloud)?.sectionHint, '未命中可见的原始点，请靠近点云重试')
+  assert.deepEqual(cloudState(cloud)?.sectionPick, {
+    route: 1, station: 2, point: [1, 2, 3], index: 7,
+  })
+  assert.equal(cloudState(undefined), undefined)
 })

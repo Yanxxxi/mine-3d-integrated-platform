@@ -4,10 +4,20 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import UiIcon from './components/UiIcon.vue'
 import { toWorld, type Position, type Observation } from './topics'
-import type { Cloud } from './cloud'
+import type { Cloud, Station } from './cloud'
 import { CLOUD_POINT_SIZE, buildCloud, cloudClippingPlanes, cloudState, type CloudSceneRuntime } from './cloudScene'
 import { appendPick, pickCloudPoint, pointLocalCoordinates } from './cloudPick'
-import { createMeasurementOverlay, type MeasurementOverlay, type MeasurementSummary } from './cloudMeasure'
+import {
+  createMeasurementOverlay,
+  createVolumeRangeOverlay,
+  MEASURE_PICK_LIMIT,
+  type MeasurementOverlay,
+  type MeasurementSummary,
+  type VolumeRangeOverlay,
+  type VolumeRangeSummary,
+} from './cloudMeasure'
+import { matchVolumeEnd, matchVolumeEndpoint, matchVolumeStart } from './cloudVolumePick'
+import { computeRouteFocusFrame } from './cloudRouteFocus'
 
 const props = defineProps<{
   cloud?: Cloud
@@ -24,7 +34,7 @@ const emit = defineEmits<{
 
 type PointXZ = [number, number]
 type ViewKey = 'panorama' | 'ground' | 'underground'
-type FocusKind = 'targets' | 'view'
+type FocusKind = 'targets' | 'view' | 'route'
 
 const UP = new THREE.Vector3(0, 1, 0)
 const ROUTE_COLORS = ['#62e1dc', '#88a7cf', '#7bd8bd', '#f0c27e', '#b9a5ff', '#7ec8e8']
@@ -113,7 +123,7 @@ const webglError = ref('')
 const isCompact = ref(false)
 const xrayMode = ref(false)
 const localPicked = ref('')
-const measureInfo = shallowRef<MeasurementSummary | null>(null)
+const measureInfo = shallowRef<MeasurementSummary | VolumeRangeSummary | null>(null)
 const measureLabelRef = ref<HTMLElement | null>(null)
 
 const labelDefs = shallowRef<LabelDef[]>([])
@@ -161,6 +171,7 @@ let fillLight: THREE.DirectionalLight | null = null
 let hemiLight: THREE.HemisphereLight | null = null
 let rimLight: THREE.DirectionalLight | null = null
 let measureOverlay: MeasurementOverlay | null = null
+let volumeOverlay: VolumeRangeOverlay | null = null
 let cloudRuntime: CloudSceneRuntime | null = null
 
 const raycaster = new THREE.Raycaster()
@@ -305,6 +316,20 @@ const viewMode = computed<ViewKey>(() => {
 const measuring = computed(
   () => Boolean(props.cloud && props.engineering && !props.presentation && cloudState(props.cloud)?.measure),
 )
+
+const sectionSelecting = computed(
+  () => Boolean(props.cloud && props.engineering && !props.presentation && cloudState(props.cloud)?.selectingSection),
+)
+
+// 体积模式图例显示所选断面范围，不再沿用旧的“断面 N m”定位信息。
+const volumeLegend = computed(() => {
+  const state = cloudState(props.cloud)
+  if (state?.measureMode !== 'volume') return ''
+  const range = state.volumeRange ?? []
+  if (range.length === 1) return `起点 ${range[0]} m · 待选终点`
+  if (range.length === 2) return `已选范围 ${range[0]}–${range[1]} m`
+  return '尚未选择范围'
+})
 
 const knownTargetIds = computed<Set<string>>(() => {
   const ids = new Set<string>(['portal'])
@@ -2361,6 +2386,11 @@ function disposeWorld(): void {
     measureOverlay.dispose()
     measureOverlay = null
   }
+  if (volumeOverlay) {
+    volumeOverlay.object.removeFromParent()
+    volumeOverlay.dispose()
+    volumeOverlay = null
+  }
   if (currentWorld) {
     scene.remove(currentWorld)
     disposeObjectTree(currentWorld)
@@ -2385,10 +2415,20 @@ function disposeWorld(): void {
   presentationFrameSamples = null
 }
 
-watch(() => [props.cloud?.mode, props.cloud?.route, props.cloud?.station, props.cloud?.clip, cloudState(props.cloud)?.measure], () => {
-  cloudRuntime?.update()
-  labelsDirty = true
-})
+watch(
+  () => [
+    props.cloud?.mode,
+    props.cloud?.route,
+    props.cloud?.station,
+    props.cloud?.clip,
+    cloudState(props.cloud)?.measure,
+    cloudState(props.cloud)?.selectingSection,
+  ],
+  () => {
+    cloudRuntime?.update()
+    labelsDirty = true
+  },
+)
 // cloud.surface 由页面组异步写入；到达、清空或失败时只替换展示页地下曲面，不重建相机。
 watch(() => [cloudState(props.cloud)?.surface, cloudState(props.cloud)?.surfaceError], () => {
   cloudRuntime?.refreshSurface()
@@ -2398,12 +2438,28 @@ watch(() => [cloudState(props.cloud)?.surface, cloudState(props.cloud)?.surfaceE
     scheduleFocus('view', false)
   }
 })
-watch(() => cloudState(props.cloud)?.picks, () => {
-  syncMeasurement()
-}, { deep: true })
-watch(measuring, (on) => {
+watch(
+  () => [
+    cloudState(props.cloud)?.picks,
+    cloudState(props.cloud)?.measureMode,
+    cloudState(props.cloud)?.measureLabel,
+    cloudState(props.cloud)?.volumeRange,
+    cloudState(props.cloud)?.measure,
+    cloudState(props.cloud)?.selectingSection,
+    cloudState(props.cloud)?.sectionPick,
+    props.cloud?.route,
+    sectionSelecting.value ? props.cloud?.station : undefined,
+  ],
+  () => {
+    syncMeasurement()
+  },
+  { deep: true },
+)
+watch([measuring, sectionSelecting], () => {
   const canvas = canvasRef.value
-  if (canvas) canvas.style.cursor = on ? 'crosshair' : 'grab'
+  if (canvas) {
+    canvas.style.cursor = sectionSelecting.value ? 'default' : measuring.value ? 'crosshair' : 'grab'
+  }
   labelsDirty = true
 })
 watch(() => props.cloud?.focus, async () => {
@@ -2411,8 +2467,27 @@ watch(() => props.cloud?.focus, async () => {
   const row = props.cloud?.row
   if (!row?.center) return
   const box = new THREE.Box3().setFromCenterAndSize(toWorld(row.center), new THREE.Vector3(6, 5, 6))
+  lastCameraRequest = 'view'
   applyCameraFocus(box, new THREE.Vector3(row.right[1]+0.18, 0.24, row.right[0]), 0.88, 0.88, true)
 })
+
+// 只响应手动选择分析巷段产生的 routeFocus 增量；进页面、导入新数据、自动识别换巷都不定位。
+let routeFocusCloud = props.cloud
+let routeFocusValue = props.cloud?.routeFocus ?? 0
+watch(
+  () => [props.cloud, props.cloud?.routeFocus ?? 0] as const,
+  ([cloud, value]) => {
+    if (cloud !== routeFocusCloud) {
+      routeFocusCloud = cloud
+      routeFocusValue = value
+      return
+    }
+    if (value > routeFocusValue && props.engineering && !props.presentation) {
+      scheduleFocus('route', true)
+    }
+    routeFocusValue = value
+  },
+)
 
 function rebuildScene(): void {
   if (!renderer || !mounted) return
@@ -2451,6 +2526,9 @@ function rebuildScene(): void {
   const portalSpec = computePortalSpec(mainRoute)
   measureOverlay = createMeasurementOverlay()
   root.add(measureOverlay.object)
+  volumeOverlay = createVolumeRangeOverlay()
+  volumeOverlay.setResolution(stageSize.width, stageSize.height)
+  root.add(volumeOverlay.object)
 
   portalRuntime = buildPortal(terrainGroup, portalSpec, glowTex)
   buildGround(terrainGroup, parcel, portalSpec, glowTex)
@@ -2502,8 +2580,49 @@ function rebuildScene(): void {
 
 function syncMeasurement(): void {
   const state = cloudState(props.cloud)
-  const picks = props.engineering && !props.presentation && state?.picks ? state.picks : []
-  measureInfo.value = measureOverlay?.update(picks) ?? null
+  const mode = state?.measureMode === 'area' || state?.measureMode === 'volume' ? state.measureMode : 'distance'
+  const label = typeof state?.measureLabel === 'string' ? state.measureLabel : ''
+  if (sectionSelecting.value) {
+    // 选择断面工具：单独显示所选原始点，并用细线轮廓替代粗黄圈；不显示量测/体积标签。
+    const pick = state?.sectionPick
+    measureOverlay?.update(pick ? [pick.point] : [], { mode: 'distance' })
+    measureInfo.value = null
+    let stations: readonly Station[] = []
+    let range: number[] = []
+    if (props.cloud) {
+      if (pick) {
+        const route = props.cloud.survey.routes[pick.route]
+        const row = route?.stations[pick.station]
+        if (route && row) {
+          stations = route.stations
+          range = [row.s]
+        }
+      } else {
+        const row = props.cloud.row
+        if (row) {
+          stations = props.cloud.segment.stations
+          range = [row.s]
+        }
+      }
+    }
+    volumeOverlay?.update(stations, range, '')
+    labelsDirty = true
+    return
+  }
+  if (mode === 'volume') {
+    // 体积量测按所选或自动识别的巷段断面区间显示，不读取/修改 picks。
+    measureOverlay?.update([], { mode: 'distance' })
+    const active = Boolean(props.engineering && !props.presentation && state?.measure && props.cloud)
+    const range = active && Array.isArray(state?.volumeRange) ? state.volumeRange : []
+    const stations = active && props.cloud ? props.cloud.segment.stations : []
+    // 等待终点（单点）或旧范围刚被替换时不显示旧标签；只有完整区间才读取 measureLabel。
+    const volumeLabel = range.length === 2 ? label : ''
+    measureInfo.value = volumeOverlay?.update(stations, range, volumeLabel) ?? null
+  } else {
+    volumeOverlay?.update([], [])
+    const picks = props.engineering && !props.presentation && state?.picks ? state.picks : []
+    measureInfo.value = measureOverlay?.update(picks, { mode, label }) ?? null
+  }
   labelsDirty = true
 }
 
@@ -2624,6 +2743,10 @@ function computeFitDistance(
 
 function applyCameraGoal(target: THREE.Vector3, goalPosition: THREE.Vector3, animate: boolean): void {
   if (!controls) return
+  // 阻尼惯性会在程序化动画暂停 controls.update 的这段时间继续保留，动画结束后继续漂移。
+  // 先存当前相机再立即 reset：恢复当前相机与目标，同时清掉旋转和平移的旧惯性。
+  controls.saveState()
+  controls.reset()
   const distance = goalPosition.distanceTo(target)
   camera.near = Math.max(0.055, distance / 650)
   camera.far = Math.max(2200, distance * 28 + siteRadius * 14)
@@ -2869,6 +2992,17 @@ function fitViewOnly(animate: boolean): void {
   applyCameraFocus(box, dir, marginX, marginY, animate)
 }
 
+/** 手动选择分析巷段后定位整巷：横向略俯视，使用当前有效断面中心与轮廓。 */
+function focusRouteWhole(animate: boolean): void {
+  const cloud = props.cloud
+  if (!cloud || !props.engineering) return
+  const frame = computeRouteFocusFrame(cloud.segment.stations, camera.position)
+  if (!frame) return
+  lastCameraRequest = 'route'
+  const compact = isCompact.value
+  applyCameraFocus(frame.box, frame.direction, 0.9, compact ? 0.87 : 0.84, animate)
+}
+
 function findEntityVisible(id: string): boolean {
   if (id === 'portal') return Boolean(terrainGroup?.visible && portalRuntime)
   if (routeRuntimes.some((item) => item.id === id)) return Boolean(undergroundGroup?.visible)
@@ -2947,6 +3081,7 @@ function scheduleFocus(kind: FocusKind, animate = true): void {
     pendingFocus = null
     if (!queued || !renderer || !hasValidSize) return
     if (queued === 'targets') focusTargetsOrView(pendingFocusAnimate)
+    else if (queued === 'route') focusRouteWhole(pendingFocusAnimate)
     else fitViewOnly(pendingFocusAnimate)
   })
 }
@@ -3097,7 +3232,7 @@ function layoutMeasureLabel(): void {
   const element = measureLabelRef.value
   if (!element) return
   const info = measureInfo.value
-  if (!info || props.presentation || !undergroundGroup?.visible) {
+  if (!info || !info.text || props.presentation || !undergroundGroup?.visible) {
     element.style.display = 'none'
     return
   }
@@ -3106,8 +3241,12 @@ function layoutMeasureLabel(): void {
   let dx = 0
   let dy = 0
   let haveEndpoints = false
-  const picks = cloudState(props.cloud)?.picks
-  if (picks && picks.length >= 2) {
+  const state = cloudState(props.cloud)
+  const picks = state?.picks
+  const areaMode = state?.measureMode === 'area'
+  const distanceMode = state?.measureMode !== 'area' && state?.measureMode !== 'volume'
+  // 只有两点距离才取两个端点的中点；面积和体积使用场景给出的标签锚点。
+  if (distanceMode && picks && picks.length >= 2) {
     measureProjection
       .set(picks[0]![0], picks[0]![2], picks[0]![1] === 0 ? 0 : -picks[0]![1])
       .project(camera)
@@ -3142,6 +3281,68 @@ function layoutMeasureLabel(): void {
   const height = element.offsetHeight || 26
   const pad = 8
   const gap = 10
+  const fits = ([left, top]: [number, number]): boolean =>
+    left >= pad && top >= pad &&
+    left + width <= stageSize.width - pad && top + height <= stageSize.height - pad
+  const overflow = ([left, top]: [number, number]): number =>
+    Math.max(0, pad - left) + Math.max(0, left + width - (stageSize.width - pad)) +
+    Math.max(0, pad - top) + Math.max(0, top + height - (stageSize.height - pad))
+
+  // 面积选区：优先在投影包围盒外找不挡边界点的位置，并用视口边界筛掉放不下的候选。
+  if (areaMode && picks && picks.length >= 3) {
+    let minX = Infinity
+    let maxX = -Infinity
+    let minY = Infinity
+    let maxY = -Infinity
+    let projectedPoints = 0
+    for (const pick of picks) {
+      measureProjection
+        .set(pick[0], pick[2], pick[1] === 0 ? 0 : -pick[1])
+        .project(camera)
+      if (measureProjection.z < -1 || measureProjection.z > 1) continue
+      const x = (measureProjection.x * 0.5 + 0.5) * stageSize.width
+      const y = (-measureProjection.y * 0.5 + 0.5) * stageSize.height
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+      minX = Math.min(minX, x)
+      maxX = Math.max(maxX, x)
+      minY = Math.min(minY, y)
+      maxY = Math.max(maxY, y)
+      projectedPoints += 1
+    }
+    if (projectedPoints >= 2) {
+      const centerX = (minX + maxX) / 2
+      const centerY = (minY + maxY) / 2
+      const maxLeft = Math.max(pad, stageSize.width - pad - width)
+      const maxTop = Math.max(pad, stageSize.height - pad - height)
+      // 上、下、右、左四侧各给一个候选；与包围盒平行的方向夹回视口后仍不挡边界点。
+      const outsideCandidates: Array<[number, number]> = [
+        [clamp(centerX - width / 2, pad, maxLeft), minY - gap - height],
+        [clamp(centerX - width / 2, pad, maxLeft), maxY + gap],
+        [maxX + gap, clamp(centerY - height / 2, pad, maxTop)],
+        [minX - gap - width, clamp(centerY - height / 2, pad, maxTop)],
+      ]
+      let outside: [number, number] | null = null
+      let outsideDistance = Infinity
+      for (const candidate of outsideCandidates) {
+        if (!fits(candidate)) continue
+        const distance = Math.hypot(
+          candidate[0] + width / 2 - centerX,
+          candidate[1] + height / 2 - centerY,
+        )
+        if (distance < outsideDistance) {
+          outsideDistance = distance
+          outside = candidate
+        }
+      }
+      if (outside) {
+        element.style.left = `${outside[0].toFixed(1)}px`
+        element.style.top = `${outside[1].toFixed(1)}px`
+        return
+      }
+    }
+    // 包围盒大到四侧都放不下时，允许退回到选区内部（沿用中点附近的左右候选并夹回视口）。
+  }
+
   const nearVertical = Math.abs(dy) >= Math.abs(dx)
   let candidates: Array<[number, number]>
   if (nearVertical) {
@@ -3159,12 +3360,6 @@ function layoutMeasureLabel(): void {
       [midX - width / 2, midY + offset],
     ]
   }
-  const fits = ([left, top]: [number, number]): boolean =>
-    left >= pad && top >= pad &&
-    left + width <= stageSize.width - pad && top + height <= stageSize.height - pad
-  const overflow = ([left, top]: [number, number]): number =>
-    Math.max(0, pad - left) + Math.max(0, left + width - (stageSize.width - pad)) +
-    Math.max(0, pad - top) + Math.max(0, top + height - (stageSize.height - pad))
   let chosen = candidates[0]!
   if (!fits(candidates[0]!)) {
     chosen = fits(candidates[1]!) || overflow(candidates[1]!) < overflow(candidates[0]!)
@@ -3247,26 +3442,33 @@ function measurementOccluders(): THREE.Object3D[] {
   return result
 }
 
-/** 量测模式下的一次点击：只吸附当前可见的原始 LAS 点，绝不拾取补面、辅助线或示例模型。 */
-function measureAt(event: PointerEvent): boolean {
-  if (!measuring.value || !props.cloud) return false
-  const state = cloudState(props.cloud)!
+interface VisibleRawPointPick {
+  index: number
+  point: Position
+}
+
+/**
+ * 量测与选择断面共用的原始点拾取：只在当前可见的原始 LAS 点里吸附，
+ * 应用同一套模型过滤、剖切、遮挡与屏幕半径判定，不拾取补面或辅助线。
+ */
+function pickVisibleRawPoint(
+  event: PointerEvent,
+  purpose: '量测' | '选择断面',
+): VisibleRawPointPick | { hint: string } | null {
+  const cloud = props.cloud
+  if (!cloud) return null
   const canvas = canvasRef.value
-  if (!canvas) return true
+  if (!canvas) return null
   if (!undergroundGroup?.visible) {
-    state.pickHint = '当前视角未显示原始点云，请切换到地下或全景后量测'
-    return true
+    return { hint: `当前视角未显示原始点云，请切换到地下或全景后${purpose}` }
   }
-  if (props.cloud.mode === '模型') {
-    state.pickHint = '模型模式不拾取补面，请切换到高程或原色点云'
-    return true
-  }
+  if (cloud.mode === '模型') return { hint: '模型模式不拾取补面，请切换到高程或原色点云' }
   const rect = canvas.getBoundingClientRect()
-  if (rect.width < 1 || rect.height < 1) return true
+  if (rect.width < 1 || rect.height < 1) return null
   camera.updateMatrixWorld()
   const index = pickCloudPoint({
-    buffer: props.cloud.buffer,
-    count: props.cloud.survey.count,
+    buffer: cloud.buffer,
+    count: cloud.survey.count,
     camera,
     width: rect.width,
     height: rect.height,
@@ -3275,20 +3477,116 @@ function measureAt(event: PointerEvent): boolean {
     radius: 14,
     pointSize: CLOUD_POINT_SIZE,
     pixelRatio: renderer?.getPixelRatio() ?? (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1),
-    clippingPlanes: cloudClippingPlanes(props.cloud),
+    clippingPlanes: cloudClippingPlanes(cloud),
     occluders: measurementOccluders(),
     raycaster,
   })
-  if (index === null) {
-    state.pickHint = '未命中可见的原始点，请靠近点云重试'
+  if (index === null) return { hint: '未命中可见的原始点，请靠近点云重试' }
+  return { index, point: pointLocalCoordinates(cloud.buffer, index) }
+}
+
+/** 量测模式下的一次点击：只吸附当前可见的原始 LAS 点，绝不拾取补面、辅助线或示例模型。 */
+function measureAt(event: PointerEvent): boolean {
+  if (!measuring.value || !props.cloud) return false
+  const state = cloudState(props.cloud)!
+  const hit = pickVisibleRawPoint(event, '量测')
+  if (!hit) return true
+  if ('hint' in hit) {
+    state.pickHint = hit.hint
     return true
   }
-  const picked = pointLocalCoordinates(props.cloud.buffer, index)
-  const next = appendPick(state.picks ?? [], picked)
-  state.picks = next
-  state.pickHint = next.length === 1
-    ? '已吸附原始点 1/2，请选择下一点'
-    : '已吸附原始点 2/2，继续点击将重新开始'
+  const { point: picked } = hit
+  if (state.measureMode === 'volume') {
+    const cloud = props.cloud
+    const range = Array.isArray(state.volumeRange) ? state.volumeRange : []
+    if (range.length === 1 && cloud.volumeOrigin) {
+      // 场景首点仍在：用它和新点联合识别同一可信巷段，自动切换 route 不触发相机定位。
+      const end = matchVolumeEnd(cloud.volumeOrigin, picked, cloud.survey.routes)
+      if (!end.ok) {
+        state.pickHint = end.hint
+        return true
+      }
+      cloud.route = end.routeIndex
+      state.volumeRange = end.range
+      cloud.volumeOrigin = null
+      state.pickHint = ''
+      labelsDirty = true
+      return true
+    }
+    if (range.length === 1) {
+      // 只有手动下拉起点、没有场景原始起点时，当前巷段内仍可直接点选终点。
+      const endpoint = matchVolumeEndpoint(picked, cloud.segment.stations)
+      if (!endpoint) {
+        state.pickHint = '终点离当前巷段的有效断面过远或位于缺测区域，请重选终点'
+        return true
+      }
+      const start = range[0]!
+      if (endpoint.station.s === start) {
+        state.pickHint = '两次点到同一断面，请选择另一个断面'
+        return true
+      }
+      state.volumeRange = [Math.min(start, endpoint.station.s), Math.max(start, endpoint.station.s)]
+      cloud.volumeOrigin = null
+      state.pickHint = ''
+      labelsDirty = true
+      return true
+    }
+    // 空范围或已完成区间后的下一次点击：在全部巷段中自动识别新的起点断面。
+    const start = matchVolumeStart(picked, cloud.survey.routes)
+    if (!start.ok) {
+      state.pickHint = start.hint
+      return true
+    }
+    cloud.route = start.routeIndex
+    state.volumeRange = [start.station.s]
+    cloud.volumeOrigin = picked
+    state.pickHint = ''
+    labelsDirty = true
+    return true
+  }
+  const multi = state.measureMode === 'area'
+  if (multi) {
+    // 面积不断追加原始点，不需要点回起点；达到 3 点后由场景自动闭合。
+    const current = Array.isArray(state.picks) ? state.picks : []
+    if (current.length >= MEASURE_PICK_LIMIT) {
+      state.pickHint = `最多拾取 ${MEASURE_PICK_LIMIT} 个点，请撤销或清空后继续`
+      return true
+    }
+    state.picks = [...current, picked]
+    state.pickHint = ''
+  } else {
+    const next = appendPick(state.picks ?? [], picked)
+    state.picks = next
+    state.pickHint = next.length === 1
+      ? '已吸附原始点 1/2，请选择下一点'
+      : '已吸附原始点 2/2，继续点击将重新开始'
+  }
+  labelsDirty = true
+  return true
+}
+
+/** 选择断面模式下的一次单击：只更新 sectionPick / sectionHint，不改 route、站号、相机或量测状态。 */
+function selectSectionAt(event: PointerEvent): boolean {
+  if (!sectionSelecting.value || !props.cloud) return false
+  const state = cloudState(props.cloud)!
+  const hit = pickVisibleRawPoint(event, '选择断面')
+  if (!hit) return true
+  if ('hint' in hit) {
+    state.sectionHint = hit.hint
+    return true
+  }
+  const match = matchVolumeStart(hit.point, props.cloud.survey.routes)
+  if (!match.ok) {
+    state.sectionHint = match.hint
+    return true
+  }
+  state.sectionPick = {
+    route: match.routeIndex,
+    station: match.index,
+    point: hit.point,
+    index: hit.index,
+  }
+  state.sectionHint = ''
   labelsDirty = true
   return true
 }
@@ -3299,6 +3597,7 @@ function onCanvasPointerUp(event: PointerEvent): void {
   if (!start || start.id !== event.pointerId || event.button !== 0) return
   if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6) return
   if (props.presentation) return
+  if (selectSectionAt(event)) return
   if (measureAt(event)) return
   const id = pickFromEvent(event)
   if (id) chooseTarget(id)
@@ -3306,7 +3605,18 @@ function onCanvasPointerUp(event: PointerEvent): void {
 
 function onCanvasPointerMove(event: PointerEvent): void {
   const canvas = canvasRef.value
-  if (!canvas || event.pointerType !== 'mouse' || event.buttons !== 0) return
+  if (!canvas) return
+  // 一旦拖动超过点击容差就取消本次点击；即使之后拖回按下点也不再触发选择。
+  if (pointerStart && pointerStart.id === event.pointerId
+    && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 6) {
+    pointerStart = null
+    return
+  }
+  if (event.pointerType !== 'mouse' || event.buttons !== 0) return
+  if (sectionSelecting.value) {
+    canvas.style.cursor = 'default'
+    return
+  }
   if (measuring.value) {
     canvas.style.cursor = 'crosshair'
     return
@@ -3321,6 +3631,10 @@ function onCanvasPointerMove(event: PointerEvent): void {
 
 function onCanvasPointerLeave(): void {
   if (canvasRef.value) canvasRef.value.style.cursor = 'grab'
+}
+
+function onCanvasPointerCancel(): void {
+  pointerStart = null
 }
 
 function resetView(): void {
@@ -3358,6 +3672,7 @@ function resizeRenderer(): void {
   }
   stageSize.width = width
   stageSize.height = height
+  volumeOverlay?.setResolution(width, height)
   isCompact.value = width < 760
   const pixelRatio = Math.min(window.devicePixelRatio || 1, width < 640 ? 1.5 : 1.75)
   renderer.setPixelRatio(pixelRatio)
@@ -3368,6 +3683,7 @@ function resizeRenderer(): void {
   labelsDirty = true
   if (sceneReady && cameraInitialized && !hasUserNavigated) {
     if (lastCameraRequest === 'targets') focusTargetsOrView(false)
+    else if (lastCameraRequest === 'route') focusRouteWhole(false)
     else fitViewOnly(false)
   }
 }
@@ -3500,6 +3816,7 @@ onMounted(async () => {
   canvas.addEventListener('pointerup', onCanvasPointerUp)
   canvas.addEventListener('pointermove', onCanvasPointerMove)
   canvas.addEventListener('pointerleave', onCanvasPointerLeave)
+  canvas.addEventListener('pointercancel', onCanvasPointerCancel)
 
   setupLights()
   rebuildScene()
@@ -3530,6 +3847,7 @@ onBeforeUnmount(() => {
     canvas.removeEventListener('pointerup', onCanvasPointerUp)
     canvas.removeEventListener('pointermove', onCanvasPointerMove)
     canvas.removeEventListener('pointerleave', onCanvasPointerLeave)
+    canvas.removeEventListener('pointercancel', onCanvasPointerCancel)
   }
   if (controls) {
     controls.removeEventListener('start', handleControlsStart)
@@ -3557,7 +3875,12 @@ defineExpose({ resetView })
   <section
     ref="rootRef"
     class="mine-scene"
-    :class="{ 'is-compact': isCompact, 'is-presentation': presentation, 'is-measuring': measuring }"
+    :class="{
+      'is-compact': isCompact,
+      'is-presentation': presentation,
+      'is-measuring': measuring,
+      'is-selecting': sectionSelecting,
+    }"
     aria-label="模拟矿井三维空间场景"
   >
     <canvas
@@ -3585,7 +3908,8 @@ defineExpose({ resetView })
             <span>{{ cloud.survey.minimum.toFixed(1) }} m</span>
             <span>{{ cloud.survey.maximum.toFixed(1) }} m</span>
           </div>
-          <p class="ring-label">{{ cloud.row.center ? '●' : '缺测' }}　断面 {{ cloud.station }} m</p>
+          <p v-if="volumeLegend" class="ring-label">{{ volumeLegend }}</p>
+          <p v-else class="ring-label">{{ cloud.row.center ? '●' : '缺测' }}　断面 {{ cloud.station }} m</p>
         </template>
       </template>
       <div v-else class="legend-head">图例</div>
@@ -3599,19 +3923,22 @@ defineExpose({ resetView })
     </aside>
 
     <div class="scene-tools" data-ui-block>
-      <div class="compass" aria-hidden="true" title="指北针">
-        <div ref="compassNeedleRef" class="compass-needle">
-          <svg viewBox="0 0 56 56">
-            <path class="compass-tip" d="M28 16L34 35L28 31L22 35Z" />
-            <path class="compass-tail" d="M28 31L31 41L28 48L25 41Z" />
-          </svg>
-          <span>北</span>
+      <slot name="view-controls" />
+      <div class="scene-actions">
+        <div class="compass" aria-hidden="true" title="指北针">
+          <div ref="compassNeedleRef" class="compass-needle">
+            <svg viewBox="0 0 56 56">
+              <path class="compass-tip" d="M28 16L34 35L28 31L22 35Z" />
+              <path class="compass-tail" d="M28 31L31 41L28 48L25 41Z" />
+            </svg>
+            <span>北</span>
+          </div>
         </div>
+        <button type="button" class="reset-button" :disabled="Boolean(webglError)" @click="resetView">
+          <UiIcon name="refresh" :size="15" />
+          <span>复位视角</span>
+        </button>
       </div>
-      <button type="button" class="reset-button" :disabled="Boolean(webglError)" @click="resetView">
-        <UiIcon name="refresh" :size="15" />
-        <span>复位视角</span>
-      </button>
     </div>
 
     <template v-if="!presentation">
@@ -3695,6 +4022,10 @@ defineExpose({ resetView })
 
 .is-measuring .mine-canvas {
   cursor: crosshair;
+}
+
+.is-selecting .mine-canvas {
+  cursor: default;
 }
 
 .measure-label {
@@ -3787,6 +4118,12 @@ defineExpose({ resetView })
   align-items: center;
   gap: 8px;
   pointer-events: auto;
+}
+
+.scene-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .compass {
@@ -4015,6 +4352,9 @@ defineExpose({ resetView })
 .is-compact .scene-tools {
   right: 12px;
   bottom: 12px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
 }
 
 .is-compact .reset-button {

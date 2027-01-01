@@ -8,8 +8,22 @@ export interface CloudSceneState {
   surface?: ArrayBuffer | null
   surfaceError?: string
   measure?: boolean
+  /** 量测模式由页面组维护；缺省按两点距离处理，兼容旧数据。 */
+  measureMode?: 'distance' | 'area' | 'volume'
   picks?: [number, number, number][]
   pickHint?: string
+  /** 量测的已算好标签；由 UI 按结果维护，场景只读取，空标签时不显示标签。 */
+  measureLabel?: string
+  /** 体积量测当前巷段的断面里程闭区间；[s] 表示已点起点等待终点，空数组表示未选。 */
+  volumeRange?: number[]
+  selectingSection?: boolean
+  sectionPick?: {
+    route: number
+    station: number
+    point: [number, number, number]
+    index: number
+  } | null
+  sectionHint?: string
 }
 
 export function cloudState(cloud: Cloud | undefined): CloudSceneState | undefined {
@@ -31,7 +45,7 @@ export interface CloudSceneRuntime {
 /** 工程页原始点云的渲染直径（CSS 像素），拾取时用同一数值判断点精灵像素覆盖。 */
 export const CLOUD_POINT_SIZE = 1.65
 
-function ring(row: Station) {
+export function stationRing(row: Station): THREE.Vector3[] {
   const center = toWorld(row.center!)
   return row.outline.map(([x = 0, z = 0]) => center.clone().add(
     new THREE.Vector3(x * row.right[0], z, -x * row.right[1]),
@@ -39,13 +53,13 @@ function ring(row: Station) {
 }
 
 // 只连接相邻有效断面。交叉口和无数据处保留开口（工程模型，不用于展示页的连续曲面）。
-function loft(stations: Station[]) {
+export function stationLoftGeometry(stations: readonly Station[]): THREE.BufferGeometry {
   const vertices: THREE.Vector3[] = []
   const indices: number[] = []
   stations.forEach((row, n) => {
     if (!row.valid) return
     const offset = vertices.length
-    const loop = ring(row)
+    const loop = stationRing(row)
     vertices.push(...loop)
     if (!stations[n - 1]?.valid) return
     const k = loop.length
@@ -57,6 +71,11 @@ function loft(stations: Station[]) {
   const geometry = new THREE.BufferGeometry().setFromPoints(vertices)
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
+  return geometry
+}
+
+function loft(stations: Station[]) {
+  const geometry = stationLoftGeometry(stations)
   const material = new THREE.MeshStandardMaterial({
     side: THREE.DoubleSide, roughness: 0.73, color: 0x609bc4,
   })
@@ -246,11 +265,12 @@ export function buildCloud(
     }
     if (marker) {
       // 量测时隐藏当前选中断面的黄色圆环，避免与拾取端点、连线混在一起；退出量测后恢复。
-      const showMarker = !cloudState(cloud)?.measure && !!cloud.row.center
+      // 选择断面工具用细线轮廓突出所选断面，避免粗黄圈盖住原始点标记。
+      const showMarker = !cloudState(cloud)?.measure && !cloudState(cloud)?.selectingSection && !!cloud.row.center
       marker.visible = showMarker
       marker.geometry.dispose()
       if (showMarker) {
-        marker.geometry = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ring(cloud.row), true), 96, 0.052, 6, true)
+        marker.geometry = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(stationRing(cloud.row), true), 96, 0.052, 6, true)
       }
     }
   }

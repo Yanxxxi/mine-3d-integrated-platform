@@ -1,6 +1,6 @@
 import { markRaw, reactive } from 'vue'
 import { request, type Position } from './topics'
-import type { LocalPoint } from './measure'
+import type { LocalPoint, MeasureMode } from './measure'
 
 export interface Station {
   s: number
@@ -34,6 +34,14 @@ export interface SurfaceData {
   indices: Uint32Array
   vertexCount: number
   triangleCount: number
+}
+
+/** 单击原始点云选中的断面与原始点。station 是断面数组下标，index 是原始点缓冲区 0 基索引。 */
+export interface SectionPick {
+  route: number
+  station: number
+  point: LocalPoint
+  index: number
 }
 
 const SURFACE_HEADER = 8
@@ -119,7 +127,11 @@ export async function loadCloud(signal: AbortSignal, file?: File) {
   return reactive({
     survey: markRaw(survey), buffer, query, route: 0, station, clip: false, mode: '高程', focus: 0,
     surface: null as ArrayBuffer | null, surfaceError: '', surfaceLoading: false,
-    measure: false, picks: [] as LocalPoint[], pickHint: '',
+    measure: false, measureMode: 'distance' as MeasureMode, measureLabel: '',
+    selectingSection: false, sectionPick: null as SectionPick | null, sectionHint: '',
+    volumeRange: [] as number[],
+    volumeOrigin: null as LocalPoint | null, routeFocus: 0,
+    picks: [] as LocalPoint[], pickHint: '',
     get segment() { return routes[this.route]! },
     get row() { return this.segment.stations[this.station] ?? this.segment.stations[0]! },
   })
