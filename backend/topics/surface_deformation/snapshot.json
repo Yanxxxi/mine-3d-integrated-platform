@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "topic_id": "surface_deformation",
+  "unit": "mm",
+  "coordinates": "mine_local_enh_m",
+  "demo": true,
+  "epoch": "2026-12-18",
+  "source": "合成联调样例，点位与数值均为虚构。2026-01-09 为时间基准，D0 为示意参考点。",
+  "algorithm": "联调 v1。正值朝向卫星，负值远离卫星。未做异常判定。",
+  "points": [
+    {"id": "D0", "pos": [0, 0, 0], "value": 0.0},
+    {"id": "D1", "pos": [12, 8, 1], "value": 3.0},
+    {"id": "D2", "pos": [-12, 6, 2], "value": -1.5},
+    {"id": "D3", "pos": [8, -12, 1], "value": null}
+  ]
+}

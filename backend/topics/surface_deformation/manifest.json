@@ -1,0 +1,7 @@
+{
+  "id": "surface_deformation",
+  "name": "地表形变（视线向累计位移）",
+  "owner": "SAR 形变组",
+  "unit": "mm",
+  "mode": "file"
+}
